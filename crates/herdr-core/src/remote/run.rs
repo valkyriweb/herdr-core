@@ -1,4 +1,4 @@
-//! Forward a call after granting a remote run access to its local parent.
+//! Forward a call after granting a remote run access to its local launcher.
 
 use super::*;
 
@@ -9,26 +9,34 @@ mod tests;
 /// Cancellation or a lost reply may hide a started child, so retain by default.
 struct RunGrant<'a> {
     core: &'a Core,
-    key: (u32, String),
+    key: (u32, String, bool),
     keep: bool,
+}
+
+fn grants(t: &mut crate::terminals::Terminal, send_only: bool) -> &mut std::collections::BTreeSet<String> {
+    if send_only { &mut t.afar_send } else { &mut t.afar }
 }
 
 impl<'a> RunGrant<'a> {
     fn start(core: &'a Core, m: &Machine, method: &str, params: &Value) -> Option<Self> {
         // An explicit parent is resolved on the destination, not on this core.
-        if method != "terminal.run" || params["no_parent"] == true || !params["parent"].is_null() {
+        if method != "terminal.run" || !params["parent"].is_null() {
             return None;
         }
         let caller = crate::addr::local(params["caller"].as_str()?, &core.info.id, &core.info.name).ok()?;
-        let parent = crate::terminals::parse_id(caller)?;
-        let key = (parent, m.id.clone());
+        let launcher = crate::terminals::parse_id(caller)?;
+        let send_only = params["no_parent"] == true;
+        if send_only && !core.settings().remote_send(&core.info.id, &m.id).is_some_and(|p| p.detached_launchers) {
+            return None;
+        }
+        let key = (launcher, m.id.clone(), send_only);
         let mut st = core.lock();
-        let t = st.reg.terminals.get(&parent)?;
-        if t.afar.contains(&m.id) && !st.afar_runs.contains_key(&key) {
+        let pending = st.afar_runs.contains_key(&key);
+        let recorded = grants(st.reg.terminals.get_mut(&launcher)?, send_only);
+        if !recorded.insert(m.id.clone()) && !pending {
             return None; // A previous launch already made this grant permanent.
         }
         st.afar_runs.entry(key.clone()).or_default().0 += 1;
-        st.reg.terminals.get_mut(&parent)?.afar.insert(m.id.clone());
         core.save(&st);
         Some(Self { core, key, keep: true })
     }
@@ -52,7 +60,7 @@ impl Drop for RunGrant<'_> {
         let keep = *keep;
         st.afar_runs.remove(&self.key);
         if !keep && let Some(t) = st.reg.terminals.get_mut(&self.key.0) {
-            t.afar.remove(&self.key.1);
+            grants(t, self.key.2).remove(&self.key.1);
             self.core.save(&st);
         }
     }

@@ -46,6 +46,28 @@ async fn provisional_grants_survive_only_successful_or_ambiguous_launches() {
         }
         assert!(core.lock().afar_runs.is_empty());
     }
+    let launcher = core
+        .lock()
+        .reg
+        .create(crate::terminals::NewTerminal { argv: vec!["true".into()], ..Default::default() }, 0)
+        .unwrap();
+    let caller = format!("here/{}", crate::terminals::address(launcher));
+    std::fs::write(&core.paths.config, "[remote_send.here.away]\ndetached_launchers = true\n").unwrap();
+    let regular = RunGrant::start(&core, &machine, "terminal.run", &json!({"caller": caller})).unwrap();
+    let detached =
+        || RunGrant::start(&core, &machine, "terminal.run", &json!({"caller": caller, "no_parent": true})).unwrap();
+    let first = detached();
+    let second = detached();
+    regular.answered(&failed());
+    first.answered(&failed());
+    assert!(core.lock().reg.terminals[&launcher].afar_send.contains("away"));
+    second.answered(&Ok(json!({})));
+    {
+        let st = core.lock();
+        assert!(!st.reg.terminals[&launcher].afar.contains("away"));
+        assert!(st.reg.terminals[&launcher].afar_send.contains("away"));
+        assert!(st.afar_runs.is_empty());
+    }
     core.flush_saved().await.unwrap();
     drop(core);
     std::fs::remove_dir_all(root).unwrap();

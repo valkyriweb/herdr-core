@@ -35,6 +35,16 @@ pub struct Config {
     /// timeout on top), and to send anything at all before its line is
     /// given up and dialed again (default 30).
     pub machine_timeout: Option<f64>,
+    /// Receiving core ID -> sending core ID -> permitted reverse sends.
+    #[serde(default)]
+    remote_send: std::collections::BTreeMap<String, std::collections::BTreeMap<String, RemoteSend>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct RemoteSend {
+    pub terminals: Vec<String>,
+    pub detached_launchers: bool,
 }
 
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
@@ -50,6 +60,10 @@ fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D
 }
 
 impl Config {
+    pub fn remote_send(&self, here: &str, worker: &str) -> Option<&RemoteSend> {
+        self.remote_send.get(here)?.get(worker)
+    }
+
     pub fn shell(&self) -> Result<Vec<String>, RpcError> {
         match &self.shell {
             None => Ok(crate::platform::own_shell()),

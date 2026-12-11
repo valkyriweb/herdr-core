@@ -141,6 +141,9 @@ pub struct Terminal {
     /// Machines (core ids) it started work on: they may call back to it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub afar: std::collections::BTreeSet<String>,
+    /// Machines it started detached work on: they may send but not call back otherwise.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub afar_send: std::collections::BTreeSet<String>,
 }
 
 impl Terminal {
@@ -315,6 +318,7 @@ impl Registry {
                 paste_gap_ms: new.template.as_ref().and_then(|t| t.paste_gap_ms),
                 foreground: None,
                 afar: Default::default(),
+                afar_send: Default::default(),
                 template: new.template.map(|t| t.name),
                 first_message: None,
                 holder: None,
@@ -436,6 +440,7 @@ const PRIVATE: &[&str] = &[
     "full_screen",
     "win32_input",
     "afar",
+    "afar_send",
     "last_cwd",
     "restart_env",
     "restart_after_ms",

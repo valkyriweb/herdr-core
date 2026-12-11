@@ -56,6 +56,40 @@ Machine installation or update copies executable code there and restarts that se
 Forgetting a machine removes the connection here, not its remote programs or state.
 See [machines](machines.md).
 
+In the reverse direction (a machine calling back over the connection **you** opened),
+normal parent callbacks are scoped to terminals that launched work on that machine.
+The receiving core can opt in to reverse sends in its own `config.toml`:
+
+```toml
+[remote_send."receiver-core-id"."worker-core-id"]
+terminals = ["t7", "t8"]
+detached_launchers = true
+```
+
+`terminals` lists designated terminals (default: none). With `detached_launchers`
+(default: false), a new remote `--no-parent` launch from a local terminal records
+send permission on that launcher for the destination machine. The job stays
+detached: no parent, exit notes, or lifetime coupling. Launches made without
+that opt-in do not grant a detached callback.
+
+Use the sending machine's `id` in `hc --json machine ls` on the receiver, and the
+receiver's `core.id` from `hc --json server status`. Entries use exact core and
+terminal IDs, not host aliases, named terminals, or wildcards. The receiving core
+ID prevents an entry from applying to the same terminal ID in another session.
+Missing entries or invalid config grant nothing; config is read on each new
+send that needs it. Remove an entry or turn off `detached_launchers` to revoke
+that permission for subsequent calls (re-enabling it restores stored detached
+grants while the launcher record exists). This does not revoke normal parent
+callbacks. Removing a machine disconnects it; that alone does not erase its
+stored grants or config entries.
+
+Both new permissions are machine-scoped and allow only `send` without `--force`
+or `--wait`. They do not grant read, get, wait, notes, or broader API access.
+An existing normal parent grant still works as before. Any client on a permitted
+machine can use its grants. A send becomes input in the receiving terminal;
+only designate terminals you trust that machine to send input to. This does not
+restrict direct SSH or local API access to the receiving account.
+
 ## State and endpoints
 
 | Item | Default |
