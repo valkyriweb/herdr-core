@@ -628,34 +628,51 @@ fn apply(record: &mut Value, kind: &str, data: &Value) {
 /// What a machine may ask of terminals here that are parents of its own.
 const CALLS_BACK: &[&str] = &["terminal.send", "terminal.get", "terminal.read", "terminal.wait"];
 
-/// A call or a note from a machine we dialed. It reaches only terminals here
-/// that started work there: adding a machine gives it no say over the rest.
+/// A call or a note from a machine we dialed. Only launchers can take normal
+/// callbacks. Detached launchers and explicitly designated terminals take sends only.
 async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Value) {
     let method = message["method"].as_str().unwrap_or_default();
     let mut params = message["params"].clone();
     let key = if method == "notes" { "parent" } else { "terminal" };
-    let parent = params[key].as_str().and_then(|t| {
+    let target = params[key].as_str().and_then(|t| {
         let st = core.lock();
         let id = st.reg.resolve(crate::addr::local(t, &core.info.id, &core.info.name).ok()?).ok()?;
-        st.reg.terminals.get(&id).filter(|t| t.afar.contains(&m.id)).map(|_| id)
+        let t = st.reg.terminals.get(&id)?;
+        Some((id, t.afar.contains(&m.id), t.afar_send.contains(&m.id)))
     });
     if method == "notes" {
-        if let (Some(id), Some(text)) = (parent, params["text"].as_str()) {
+        if let (Some((id, true, _)), Some(text)) = (target, params["text"].as_str()) {
             core.lock().afar_notes.entry(id).or_default().push(text.into());
             let _ = core.jobs.send(crate::notes::Job::Notes(id));
         }
         return;
     }
-    let result = match parent.filter(|_| CALLS_BACK.contains(&method)) {
+    let allowed = target.and_then(|(id, parent, detached)| {
+        if parent && CALLS_BACK.contains(&method) {
+            return Some((id, true));
+        }
+        if method != "terminal.send" || params["force"] == true || params["wait"] == true {
+            return None;
+        }
+        let config = core.settings();
+        let policy = config.remote_send(&core.info.id, &m.id)?;
+        (detached && policy.detached_launchers || policy.terminals.contains(&crate::terminals::address(id)))
+            .then_some((id, false))
+    });
+    let result = match allowed {
         None => Err(RpcError::new(
             "denied",
             format!("{} may only reach the terminals here that started its own", m.name),
             "",
         )),
-        Some(id) => {
+        Some((id, parent)) => {
             params["terminal"] = crate::terminals::address(id).into();
             if let Some(caller) = params["caller"].as_str() {
-                params["caller"] = format!("{}/{caller}", m.name).into();
+                if parent || crate::terminals::parse_id(caller).is_some() {
+                    params["caller"] = format!("{}/{caller}", m.name).into();
+                } else {
+                    params["caller"] = Value::Null;
+                }
             }
             let call = crate::api::Call { core: &core, conn: None, plain: None };
             crate::api::dispatch(&call, method, params).await
@@ -849,7 +866,7 @@ const ON_A_TERMINAL: &[&str] = &[
 pub enum To {
     /// A machine this core added.
     Machine(Machine),
-    /// A core that dialed in: only to the parents of its terminals here.
+    /// A core that dialed in: its own policy decides which callbacks it accepts.
     Peer { id: String, name: String },
 }
 

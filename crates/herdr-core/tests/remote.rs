@@ -378,14 +378,18 @@ fn a_first_foreground_remote_child_can_reach_only_its_parent() {
 }
 
 #[test]
-fn failed_or_detached_remote_runs_do_not_grant_access_to_the_caller() {
+fn failed_or_explicitly_parented_remote_runs_do_not_grant_access_to_the_caller() {
     let (rohan, s) = with_rohan();
     let remote_parent = run(&rohan, &["sleep", "100"]);
     let core_id = s.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
+    let worker = rohan.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
+    let config = s.root.join("config/herdr-core/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, format!("[remote_send.\"{core_id}\".\"{worker}\"]\ndetached_launchers = true\n")).unwrap();
     for args in [
-        vec!["--no-parent", "true"],
         vec!["--parent", &remote_parent, "true"],
         vec!["missing-program-for-callback-test"],
+        vec!["--no-parent", "missing-program-for-callback-test"],
     ] {
         let parent = run(&s, &["sleep", "100"]);
         let out = s
@@ -395,22 +399,120 @@ fn failed_or_detached_remote_runs_do_not_grant_access_to_the_caller() {
             .args(&args)
             .output()
             .unwrap();
-        if args.len() == 1 {
+        if args[0] == "--parent" {
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(result["parent"], format!("rohan/{remote_parent}"), "{result}");
+        } else {
             assert!(!out.status.success());
             let error: Value = serde_json::from_slice(&out.stderr).unwrap();
             assert_eq!(error["error"]["kind"], "spawn_failed", "{error}");
-        } else {
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            let result: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(
-                result["parent"],
-                if args[0] == "--parent" { json!(format!("rohan/{remote_parent}")) } else { Value::Null },
-                "{result}"
-            );
         }
-        let (_, denied) = rohan.err(&["--json", "get", &format!("{core_id}/{parent}")]);
+        let (_, denied) = rohan.err(&["--json", "send", &format!("{core_id}/{parent}"), "no"]);
         assert_eq!(denied["error"]["kind"], "denied", "{denied}");
     }
+}
+
+#[test]
+fn detached_launchers_and_designated_coordinators_take_only_sends_from_selected_workers() {
+    let (cold, warm, other, mut desk) = (Session::new(), Session::new(), Session::new(), Session::new());
+    desk.env.push(fake_ssh(&desk, &[("cold", &cold), ("warm", &warm), ("other", &other)]));
+    for worker in ["cold", "warm", "other"] {
+        desk.json(&["machine", "add", worker]);
+    }
+    let id = |s: &Session| s.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
+    let desk_id = id(&desk);
+    let terminal = || run(&desk, &["sh", "-c", "while read -r line; do printf 'got:%s\\n' \"$line\"; done"]);
+    let launcher = terminal();
+    let first = terminal();
+    let second = terminal();
+    let unrelated = terminal();
+    let run_on = |worker: &str, flags: &[&str]| {
+        let out = desk
+            .cmd()
+            .env("HC_TERMINAL_ID", &launcher)
+            .args(["--json", "run", "--on", worker, "--bg", "--keep"])
+            .args(flags)
+            .args(["sleep", "100"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let address = |t: &str| format!("{desk_id}/{t}");
+    let denied = |s: &Session, args: &[&str]| {
+        let (_, error) = s.err(args);
+        assert_eq!(error["error"]["kind"], "denied", "{args:?}: {error}");
+    };
+    // The older ordinary launch grants warm callbacks but says nothing about cold.
+    assert_eq!(run_on("warm", &[])["parent"], launcher);
+    assert_eq!(get(&warm, &address(&launcher))["state"], "live");
+    denied(&cold, &["get", &address(&launcher)]);
+    denied(&cold, &["send", &address(&launcher), "no"]);
+    let config = |s: &Session, contents: &str| {
+        let path = s.root.join("config/herdr-core/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    let policy = |here: &str, worker: &Session, detached: bool| {
+        format!(
+            "[remote_send.\"{here}\".\"{}\"]\nterminals = [\"{first}\", \"{second}\"]\ndetached_launchers = {detached}\n",
+            id(worker)
+        )
+    };
+    // Only the receiver's policy counts. The wrong local core ID must not match, either.
+    config(&cold, &policy(&desk_id, &cold, true));
+    config(&desk, &policy("other-core", &cold, true));
+    denied(&cold, &["send", &address(&first), "no"]);
+    config(&desk, &policy(&desk_id, &cold, false));
+    assert!(run_on("cold", &["--no-parent"])["parent"].is_null());
+    cold.json(&["send", &address(&first), "coordinator-only"]);
+    denied(&cold, &["send", &address(&launcher), "no"]);
+    let enabled = format!("{}{}", policy(&desk_id, &cold, true), policy(&desk_id, &warm, true));
+    config(&desk, &enabled);
+    denied(&cold, &["send", &address(&launcher), "no"]); // No grant recorded before opt-in.
+    for (worker, name) in [(&cold, "cold"), (&warm, "warm")] {
+        let run = run_on(name, &["--no-parent"]);
+        assert!(run["parent"].is_null());
+        let local = run["address"].as_str().unwrap().split_once('/').unwrap().1;
+        for target in [&launcher, &first, &second] {
+            let msg = format!("from-{name}-{target}");
+            let out =
+                worker.cmd().env("HC_TERMINAL_ID", local).args(["send", &address(target), &msg]).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            wait_until("message delivered to the authorized terminal", || {
+                text(&desk, target).contains(&format!("got:{msg}"))
+            });
+        }
+        denied(worker, &["send", &address(&unrelated), "no"]);
+        for target in [&first, &second] {
+            denied(worker, &["get", &address(target)]);
+            denied(worker, &["read", &address(target)]);
+            denied(worker, &["send", &address(target), "no", "--force"]);
+            denied(worker, &["send", &address(target), "no", "--wait"]);
+        }
+    }
+    denied(&cold, &["get", &address(&launcher)]);
+    denied(&cold, &["send", &address(&launcher), "no", "--wait"]);
+    denied(&cold, &["send", &address(&launcher), "no", "--force"]);
+    denied(&other, &["send", &address(&first), "no"]);
+    config(&desk, "remote_send = true\n");
+    denied(&cold, &["send", &address(&first), "no"]);
+    denied(&cold, &["send", &address(&launcher), "no"]);
+    config(&desk, "");
+    denied(&warm, &["send", &address(&second), "no"]);
+    assert_eq!(get(&warm, &address(&launcher))["state"], "live");
+    config(&desk, &enabled);
+    desk.json(&["server", "restart"]);
+    wait_until("worker reconnects", || {
+        desk.json(&["machine", "ls"])["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "cold" && m["state"] == "connected")
+    });
+    cold.json(&["send", &address(&launcher), "after-restart"]);
+    wait_until("the detached grant survived restart", || text(&desk, &launcher).contains("got:after-restart"));
 }
 
 #[test]

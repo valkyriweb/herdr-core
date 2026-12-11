@@ -211,6 +211,12 @@ On Windows, `--via` is a program and its arguments (CommandLineToArgvW split,
 no shell), with the remote line appended as one argument, no console window;
 Unix stays an sh line. For WSL: `hc machine add --via 'wsl.exe -d Ubuntu -e sh -c' --name wsl`.
 
+The receiving core can allow ordinary reverse sends from a specific machine
+via `remote_send` in its own config: to designated terminal IDs, and optionally
+back to terminals that launched work there with `--no-parent`. Detached jobs
+still have no parent or exit notes. These grants don't allow read, get, wait,
+`--force` or `--wait`; normal parent grants are unchanged.
+
 A machine whose SSH login fails shows `needs_login` and retries slowly (up to
 every 10 minutes); `hc machine login <name>` in a terminal reconnects now.
 
