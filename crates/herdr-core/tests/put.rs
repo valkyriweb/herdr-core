@@ -41,21 +41,48 @@ fn a_file_lands_beside_the_terminal_keeps_its_name_and_goes_with_it() {
     s.json(&["put", &there, file.to_str().unwrap()]);
 }
 
-/// What `hc` printed once it succeeded, and the most memory it held, in bytes:
-/// it is reaped with wait4, which tells.
-fn peak_memory(mut hc: std::process::Child) -> (serde_json::Value, u64) {
-    let mut out = Vec::new();
-    std::io::Read::read_to_end(&mut hc.stdout.take().unwrap(), &mut out).unwrap();
-    let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
-    assert_eq!(unsafe { libc::wait4(hc.id() as i32, &mut status, 0, &mut usage) }, hc.id() as i32);
-    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "{}", String::from_utf8_lossy(&out));
+/// Runs `hc` from a fresh minimal child process and returns its JSON stdout
+/// and peak RSS in bytes (`wait4` `ru_maxrss`). Spawning through a tiny helper
+/// isolates Linux's `fork`+`execve` `hiwater_rss` inheritance from the test
+/// runner and concurrent sibling tests.
+fn peak_memory(s: &Session, args: &[&str]) -> (serde_json::Value, u64) {
+    let rss_file = s.root.join("maxrss");
+    let runner = "import os, sys\n\
+        pid = os.posix_spawn(sys.argv[2], sys.argv[2:], os.environ)\n\
+        _, status, usage = os.wait4(pid, 0)\n\
+        open(sys.argv[1], 'w').write(str(usage.ru_maxrss))\n\
+        sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status))\n";
+    let out = s
+        .program("python3")
+        .args(["-S", "-c", runner])
+        .arg(&rss_file)
+        .arg(&s.bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "hc {args:?} failed: {}\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let raw: u64 = std::fs::read_to_string(&rss_file).unwrap().trim().parse().unwrap();
     // Bytes on macOS, KB elsewhere.
-    let peak = usage.ru_maxrss as u64 * if cfg!(target_os = "macos") { 1 } else { 1024 };
-    (serde_json::from_slice(&out).unwrap(), peak)
+    let peak = raw * if cfg!(target_os = "macos") { 1 } else { 1024 };
+    (serde_json::from_slice(&out.stdout).unwrap(), peak)
 }
 
-/// Minimal FIPS 180-4 SHA-256 for verifying multi-MB streaming transfer integrity.
-fn sha256(data: &[u8]) -> [u8; 32] {
+/// Minimal streaming FIPS 180-4 SHA-256 for verifying multi-MB transfer integrity.
+struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
         0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
@@ -66,17 +93,17 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] =
-        [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    let bit_len = (data.len() as u64) * 8;
-    let (blocks, rem) = data.as_chunks::<64>();
-    let mut pad = [0u8; 128];
-    pad[..rem.len()].copy_from_slice(rem);
-    pad[rem.len()] = 0x80;
-    let pad_len = if rem.len() < 56 { 64 } else { 128 };
-    pad[pad_len - 8..pad_len].copy_from_slice(&bit_len.to_be_bytes());
-    let (tail, _) = pad[..pad_len].as_chunks::<64>();
-    for block in blocks.iter().chain(tail.iter()) {
+
+    fn new() -> Self {
+        Self {
+            h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            buf: [0; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes(*word);
@@ -86,11 +113,11 @@ fn sha256(data: &[u8]) -> [u8; 32] {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for (&k, &word) in Self::K.iter().zip(&w) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(k).wrapping_add(word);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -107,11 +134,102 @@ fn sha256(data: &[u8]) -> [u8; 32] {
             *slot = slot.wrapping_add(delta);
         }
     }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len() as u64;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.h, &block);
+                self.buf_len = 0;
+            }
+        }
+        let (blocks, rem) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress(&mut self.h, block);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    out
+
+    fn finish(mut self) -> [u8; 32] {
+        let bit_len = self.total_len * 8;
+        let mut pad = [0u8; 128];
+        pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        pad[self.buf_len] = 0x80;
+        let pad_len = if self.buf_len < 56 { 64 } else { 128 };
+        pad[pad_len - 8..pad_len].copy_from_slice(&bit_len.to_be_bytes());
+        let (tail, _) = pad[..pad_len].as_chunks::<64>();
+        for block in tail {
+            Self::compress(&mut self.h, block);
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish()
+}
+
+fn pattern_byte(i: usize) -> u8 {
+    (i ^ (i >> 9) ^ (i >> 17)) as u8
+}
+
+/// Streams `len` deterministic bytes to `path` in 64 KiB chunks (never holding
+/// the whole file in the test process) and returns its SHA-256 digest.
+fn write_pattern(path: &std::path::Path, len: usize) -> [u8; 32] {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path).unwrap();
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 << 10];
+    let mut written = 0;
+    while written < len {
+        let n = buf.len().min(len - written);
+        for (j, b) in buf[..n].iter_mut().enumerate() {
+            *b = pattern_byte(written + j);
+        }
+        file.write_all(&buf[..n]).unwrap();
+        hasher.update(&buf[..n]);
+        written += n;
+    }
+    hasher.finish()
+}
+
+/// Verifies `path` has exact byte-for-byte parity and matching SHA-256 against
+/// the `len`-byte pattern, streaming in 64 KiB chunks.
+fn verify_pattern(path: &std::path::Path, len: usize, expected_sha: [u8; 32], label: &str) {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).unwrap();
+    let mut hasher = Sha256::new();
+    let mut got = [0u8; 64 << 10];
+    let mut want = [0u8; 64 << 10];
+    let mut seen = 0;
+    loop {
+        let n = file.read(&mut got).unwrap();
+        if n == 0 {
+            break;
+        }
+        for (j, b) in want[..n].iter_mut().enumerate() {
+            *b = pattern_byte(seen + j);
+        }
+        assert_eq!(&got[..n], &want[..n], "byte mismatch at offset {seen} on {label}");
+        hasher.update(&got[..n]);
+        seen += n;
+    }
+    assert_eq!(seen, len, "length mismatch on {label}");
+    assert_eq!(hasher.finish(), expected_sha, "SHA-256 mismatch on {label}");
 }
 
 #[test]
@@ -122,42 +240,51 @@ fn a_big_file_goes_in_pieces_and_hc_holds_one_at_a_time() {
     s.json(&["machine", "add", "rohan"]);
     let here = run(&s, &["sleep", "100"]);
     let file = s.root.join("clip.mov");
-    let put =
-        || s.cmd().args(["--json", "put", &here]).arg(&file).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let file_str = file.to_str().unwrap().to_string();
     std::fs::write(&file, b"tiny").unwrap();
-    let (_, tiny) = peak_memory(put());
+    let (_, tiny) = peak_memory(&s, &["--json", "put", &here, &file_str]);
     // Odd-sized, and no stretch of it looks like another.
-    let clip: Vec<u8> = (0..(24 << 20) + 12_345u32).map(|i| (i ^ (i >> 9) ^ (i >> 17)) as u8).collect();
-    std::fs::write(&file, &clip).unwrap();
-    let (r, peak) = peak_memory(put());
-    // Sanity-check the SHA-256 helper against the NIST "abc" test vector.
+    let clip_len = (24 << 20) + 12_345;
+    let clip_sha = write_pattern(&file, clip_len);
+    let (r, peak) = peak_memory(&s, &["--json", "put", &here, &file_str]);
+    // Sanity-check the streaming SHA-256 helper against the NIST "abc" test vector.
     assert_eq!(sha256(b"abc")[..4], [0xba, 0x78, 0x16, 0xbf]);
-    assert_eq!(r["bytes"], clip.len(), "{r}");
-    let landed = std::fs::read(r["path"].as_str().unwrap()).unwrap();
-    assert_eq!(sha256(&landed), sha256(&clip), "SHA-256 mismatch on local streaming put");
-    assert!(landed == clip, "not the same bytes");
+    let mut split = Sha256::new();
+    split.update(b"a");
+    split.update(b"bc");
+    assert_eq!(split.finish(), sha256(b"abc"));
+    assert_eq!(r["bytes"], clip_len, "{r}");
+    verify_pattern(std::path::Path::new(r["path"].as_str().unwrap()), clip_len, clip_sha, "local streaming put");
     // Whole, it would take 24 MB more, and its base64 32 more.
-    assert!(peak < tiny + (16 << 20), "hc held {} MB more than for a tiny put", peak.saturating_sub(tiny) >> 20);
+    assert!(
+        peak < tiny + (16 << 20),
+        "hc held {} MB more than for a tiny put (tiny {} MB, peak {} MB)",
+        peak.saturating_sub(tiny) >> 20,
+        tiny >> 20,
+        peak >> 20
+    );
 
     // Exact chunk boundary (9 MB = 9 * MAX_PIECE) and exact inline cap (8 MB).
-    for (name, slice) in [("aligned.bin", &clip[..9 << 20]), ("boundary.bin", &clip[..8 << 20])] {
+    for (name, len) in [("aligned.bin", 9 << 20), ("boundary.bin", 8 << 20)] {
         let f = s.root.join(name);
-        std::fs::write(&f, slice).unwrap();
+        let expected_sha = write_pattern(&f, len);
         let res = s.json(&["put", &here, f.to_str().unwrap()]);
-        assert_eq!(res["bytes"], slice.len(), "{res}");
-        let got = std::fs::read(res["path"].as_str().unwrap()).unwrap();
-        assert_eq!(sha256(&got), sha256(slice), "SHA-256 mismatch for {name}");
+        assert_eq!(res["bytes"], len, "{res}");
+        verify_pattern(std::path::Path::new(res["path"].as_str().unwrap()), len, expected_sha, name);
     }
 
     // To another machine, passed on piece by piece.
     let there = run(&s, &["--on", "rohan", "sleep", "100"]);
-    let clip = &clip[..(8 << 20) + 12_345];
-    std::fs::write(&file, clip).unwrap();
-    let afar = s.json(&["put", &there, file.to_str().unwrap()]);
-    assert_eq!(afar["bytes"], clip.len(), "{afar}");
-    let afar_bytes = std::fs::read(afar["path"].as_str().unwrap()).unwrap();
-    assert_eq!(sha256(&afar_bytes), sha256(clip), "SHA-256 mismatch on remote streaming put");
-    assert!(afar_bytes == clip, "not the same bytes there: {afar}");
+    let remote_len = (8 << 20) + 12_345;
+    let remote_sha = write_pattern(&file, remote_len);
+    let afar = s.json(&["put", &there, &file_str]);
+    assert_eq!(afar["bytes"], remote_len, "{afar}");
+    verify_pattern(
+        std::path::Path::new(afar["path"].as_str().unwrap()),
+        remote_len,
+        remote_sha,
+        "remote streaming put",
+    );
     assert!(parts(&rohan).is_empty(), "{:?}", parts(&rohan));
 }
 

@@ -773,6 +773,7 @@ fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed:
             return;
         }
         if oversized {
+            line = Vec::new(); // release the 16 MB buffer before draining the rest
             loop {
                 let Ok(buf) = from.fill_buf() else { return };
                 if buf.is_empty() {
@@ -793,6 +794,7 @@ fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed:
             }
         }
         if last {
+            drop(line);
             return pump(from, to);
         }
     }

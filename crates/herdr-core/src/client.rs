@@ -301,6 +301,11 @@ pub struct Framed {
     stream: Stream,
     reader: BufReader<Stream>,
     next: u64,
+    /// Reused outbound frame buffer (`[HEADER][JSON]`), preventing per-chunk
+    /// multi-MB allocations across varying piece sizes.
+    frame: Vec<u8>,
+    /// Reused inbound reply payload buffer.
+    reply: Vec<u8>,
     /// What the core takes, as its hello said.
     pub features: Vec<String>,
 }
@@ -319,20 +324,37 @@ impl Framed {
         }
         let features = reply["result"]["features"].as_array().into_iter().flatten();
         let features = features.filter_map(|f| f.as_str().map(String::from)).collect();
-        Ok(Framed { stream, reader, next: 1, features })
+        Ok(Framed { stream, reader, next: 1, frame: Vec::new(), reply: Vec::new(), features })
     }
 
-    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
+    /// Pre-sizes the outbound frame buffer so growing chunks never reallocate across size classes.
+    pub fn reserve_write(&mut self, bytes: usize) {
+        self.frame.reserve(bytes);
+    }
+
+    pub fn call(&mut self, method: &str, params: &impl serde::Serialize) -> Result<Value, RpcError> {
+        #[derive(serde::Serialize)]
+        struct Request<'a, P: serde::Serialize + ?Sized> {
+            jsonrpc: &'static str,
+            id: u64,
+            method: &'a str,
+            params: &'a P,
+        }
         let lost = |e: std::io::Error| unavailable(format!("lost the core: {e}"));
         let id = self.next;
         self.next += 1;
-        let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
-        req["params"] = params; // moved in: json! would copy a piece
-        (&self.stream).write_all(&wire::encode(0, wire::DATA, req.to_string().as_bytes())).map_err(lost)?;
+        self.frame.clear();
+        self.frame.resize(wire::HEADER, 0);
+        serde_json::to_writer(&mut self.frame, &Request { jsonrpc: "2.0", id, method, params })
+            .map_err(|e| unavailable(e.to_string()))?;
+        let len = self.frame.len() - wire::HEADER;
+        self.frame[..wire::HEADER].copy_from_slice(&wire::encode_header(0, wire::DATA, len));
+        (&self.stream).write_all(&self.frame).map_err(lost)?;
         loop {
-            let (channel, kind, payload) = read_frame(&mut self.reader).ok_or_else(|| unavailable(CLOSED.into()))?;
+            let (channel, kind) =
+                read_frame_into(&mut self.reader, &mut self.reply).ok_or_else(|| unavailable(CLOSED.into()))?;
             let reply: Value = match (channel, kind) {
-                (0, wire::DATA) => serde_json::from_slice(&payload).map_err(|e| unavailable(e.to_string()))?,
+                (0, wire::DATA) => serde_json::from_slice(&self.reply).map_err(|e| unavailable(e.to_string()))?,
                 _ => continue,
             };
             if reply["id"] == id {
@@ -350,12 +372,18 @@ pub const HELLO_FRAMED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hel
 
 /// One frame from a blocking reader; None once it ends or breaks.
 pub fn read_frame(r: &mut impl Read) -> Option<(u32, u8, Vec<u8>)> {
+    let mut payload = Vec::new();
+    let (channel, kind) = read_frame_into(r, &mut payload)?;
+    Some((channel, kind, payload))
+}
+
+fn read_frame_into(r: &mut impl Read, payload: &mut Vec<u8>) -> Option<(u32, u8)> {
     let mut header = [0u8; wire::HEADER];
     r.read_exact(&mut header).ok()?;
     let (channel, kind, len) = wire::decode_header(&header).ok()?;
-    let mut payload = vec![0; len];
-    r.read_exact(&mut payload).ok()?;
-    Some((channel, kind, payload))
+    payload.resize(len, 0);
+    r.read_exact(payload).ok()?;
+    Some((channel, kind))
 }
 
 /// The hc terminal we run in, if it belongs to the core we talk to: its id

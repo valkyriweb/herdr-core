@@ -21,13 +21,19 @@ const DIGIT: [Option<u8>; 256] = {
 
 pub fn encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    encode_into(bytes, &mut out);
+    out
+}
+
+/// Appends base64 for `bytes` to `out`, reusing its capacity.
+pub fn encode_into(bytes: &[u8], out: &mut String) {
+    out.reserve(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
         for i in 0..4 {
             out.push(if i <= chunk.len() { B64[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
         }
     }
-    out
 }
 
 pub fn decode(text: &str) -> Option<Vec<u8>> {
@@ -65,8 +71,10 @@ pub fn stage(state: &Path, id: u32, name: &str, bytes: &[u8]) -> io::Result<Path
     std::fs::create_dir_all(&dir)?;
     land(&dir, name, |path| {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-        // One that fails (a full disk) leaves no part of itself.
-        f.write_all(bytes).inspect_err(|_| drop(std::fs::remove_file(path)))
+        // One that fails (a full disk) leaves no part of itself; close before removing (Windows).
+        let wrote = f.write_all(bytes);
+        drop(f);
+        wrote.inspect_err(|_| drop(std::fs::remove_file(path)))
     })
 }
 
@@ -176,9 +184,16 @@ mod tests {
 
     #[test]
     fn base64_round_trips_and_names_are_safe() {
+        let mut reused = String::with_capacity(64);
+        let ptr = reused.as_ptr();
         for len in 0..10 {
             let bytes: Vec<u8> = (0..len).map(|i| (i * 37) as u8).collect();
-            assert_eq!(decode(&encode(&bytes)).unwrap(), bytes);
+            let encoded = encode(&bytes);
+            reused.clear();
+            encode_into(&bytes, &mut reused);
+            assert_eq!(reused, encoded);
+            assert_eq!(reused.as_ptr(), ptr, "reuses capacity");
+            assert_eq!(decode(&encoded).unwrap(), bytes);
         }
         assert_eq!(encode(b"hi!"), "aGkh");
         assert_eq!(decode("not base64!"), None);

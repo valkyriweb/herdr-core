@@ -43,10 +43,11 @@ fn in_pieces(paths: &Paths, p: &PutParams, file: &mut std::fs::File, size: u64) 
     }
     let transfer = crate::platform::random_hex();
     let begin = json!({"terminal": p.terminal, "name": p.name, "bytes": size, "transfer": transfer});
+    core.reserve_write(crate::wire::HEADER + put::MAX_PIECE.div_ceil(3) * 4 + 256);
     let sent = send(file, begin, size, |method, params| core.call(method, params));
     if sent.is_err() {
         // What came is removed; a closed connection does the same.
-        let _ = core.call("terminal.put_abort", json!({"transfer": transfer}));
+        let _ = core.call("terminal.put_abort", &json!({"transfer": transfer}));
     }
     sent.map_err(|e| client::explain_closed(paths, e))
 }
@@ -57,10 +58,10 @@ fn send(
     file: &mut impl Read,
     begin: Value,
     size: u64,
-    mut call: impl FnMut(&str, Value) -> Result<Value, RpcError>,
+    mut call: impl FnMut(&str, &Value) -> Result<Value, RpcError>,
 ) -> Result<Value, RpcError> {
-    let transfer = begin["transfer"].clone();
-    call("terminal.put_begin", begin)?;
+    let transfer = &begin["transfer"];
+    call("terminal.put_begin", &begin)?;
     let changed = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::UnexpectedEof => {
             RpcError::new("usage", "the file shrank while it was sent", "send it again once it holds still")
@@ -68,20 +69,26 @@ fn send(
         _ => RpcError::new("usage", format!("cannot read the file: {e}"), ""),
     };
     let mut buf = vec![0; put::MAX_PIECE];
+    let mut chunk = json!({"transfer": transfer, "offset": 0u64});
+    // Pre-sized and reused across chunks so varying piece sizes never churn large allocations.
+    chunk["data"] = String::with_capacity(put::MAX_PIECE.div_ceil(3) * 4).into();
     let (mut offset, mut piece, mut quickest) = (0u64, put::FIRST_PIECE, Duration::MAX);
     while offset < size {
         let n = (piece as u64).min(size - offset) as usize;
         file.read_exact(&mut buf[..n]).map_err(changed)?;
         let sent = Instant::now();
-        let mut chunk = json!({"transfer": transfer, "offset": offset});
-        chunk["data"] = put::encode(&buf[..n]).into(); // moved in: json! would copy it
-        call("terminal.put_chunk", chunk)?;
+        chunk["offset"] = offset.into();
+        if let Value::String(data) = &mut chunk["data"] {
+            data.clear();
+            put::encode_into(&buf[..n], data);
+        }
+        call("terminal.put_chunk", &chunk)?;
         let took = sent.elapsed();
         quickest = quickest.min(took);
         piece = put::next_piece(piece, took, quickest);
         offset += n as u64;
     }
-    call("terminal.put_finish", json!({"transfer": transfer}))
+    call("terminal.put_finish", &json!({"transfer": transfer}))
 }
 
 #[cfg(test)]
