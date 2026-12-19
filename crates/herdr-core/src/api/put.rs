@@ -1,4 +1,4 @@
-//! `terminal.put` here, and the pieces another core sends a put in.
+//! `terminal.put` here, and the pieces a bigger put comes in, from a client or another core.
 
 use super::*;
 use crate::put::{self, Transfer};
@@ -44,7 +44,7 @@ pub(super) async fn terminal_put(core: Ctx<'_>, p: PutParams) -> Result<PutResul
     }
     let id = live(core, &p.terminal)?;
     let path = put::stage(&core.paths.state, id, &p.name, &bytes).map_err(cannot_write)?;
-    Ok(PutResult { path: path.display().to_string(), bytes: bytes.len() })
+    Ok(PutResult { path: path.display().to_string(), bytes: bytes.len() as u64 })
 }
 
 /// Pieces come from the connection that began the transfer; it ends with it.
@@ -52,14 +52,6 @@ fn conn(core: Ctx<'_>) -> Result<(&Arc<crate::wire::Conn>, usize), RpcError> {
     core.conn.map(|c| (c, crate::remote::conn_key(c))).ok_or_else(|| {
         RpcError::new("needs_framed", "a put in pieces needs a framed connection", "send hello with framed: true")
     })
-}
-
-/// A transfer's handle: what the sender picked, checked before anything keeps it.
-fn handle(transfer: &str) -> Result<(), RpcError> {
-    match (16..=64).contains(&transfer.len()) && transfer.bytes().all(|b| b.is_ascii_hexdigit()) {
-        true => Ok(()),
-        false => Err(RpcError::invalid_params("transfer must be 16 to 64 hex digits")),
-    }
 }
 
 fn transfer<'a>(st: &'a mut State, conn: usize, handle: &str) -> Result<&'a mut Transfer, RpcError> {
@@ -75,7 +67,7 @@ fn gone(handle: &str) -> RpcError {
 /// returns: the begin is pending until that task ends, however it ends
 /// (answered, refused before its handler ran, cancelled).
 pub fn begin_read(conn: &Arc<crate::wire::Conn>, request: &serde_json::Value) -> Option<Pending> {
-    let h = request["params"]["transfer"].as_str().filter(|h| handle(h).is_ok());
+    let h = request["params"]["transfer"].as_str().filter(|h| put::valid_handle(h).is_ok());
     let h = h.filter(|_| request["method"] == "terminal.put_begin")?;
     lock(&conn.puts_pending).entry(h.to_string()).or_default().0 += 1;
     Some(Pending(conn.clone(), h.to_string()))
@@ -98,16 +90,14 @@ impl Drop for Pending {
 
 pub(super) async fn terminal_put_begin(core: Ctx<'_>, p: PutBeginParams) -> Result<PutBeginResult, RpcError> {
     let (c, conn) = conn(core)?;
-    handle(&p.transfer)?;
-    if p.bytes > put::MAX_BYTES {
-        return Err(too_big());
-    }
+    put::valid_handle(&p.transfer)?;
     let id = live(core, &p.terminal)?;
     let busy = || RpcError::new("unavailable", "too many puts at once here", "try again when one is done");
     let taken = || RpcError::invalid_params(format!("put {} is taken", p.transfer));
+    let relay_key = (conn, p.transfer.clone());
     {
         let st = core.lock();
-        if st.puts.contains_key(&p.transfer) {
+        if st.puts.contains_key(&p.transfer) || st.put_relays.contains_key(&relay_key) {
             return Err(taken());
         }
         if st.puts.len() >= put::MAX_TRANSFERS {
@@ -127,7 +117,7 @@ pub(super) async fn terminal_put_begin(core: Ctx<'_>, p: PutBeginParams) -> Resu
         Some(RpcError::new("unavailable", "its connection closed", ""))
     } else if lock(&c.puts_pending).get(&p.transfer).is_some_and(|(_, aborted)| *aborted) {
         Some(RpcError::new("not_found", format!("put {} was aborted", p.transfer), ""))
-    } else if st.puts.contains_key(&p.transfer) {
+    } else if st.puts.contains_key(&p.transfer) || st.put_relays.contains_key(&relay_key) {
         Some(taken())
     } else if !is_live(&st, id) {
         Some(finished(id))
@@ -152,7 +142,7 @@ pub(super) async fn terminal_put_begin(core: Ctx<'_>, p: PutBeginParams) -> Resu
 
 pub(super) async fn terminal_put_chunk(core: Ctx<'_>, p: PutPieceParams) -> Result<PutPieceResult, RpcError> {
     let (_, conn) = conn(core)?;
-    handle(&p.transfer)?;
+    put::valid_handle(&p.transfer)?;
     let too_big = || RpcError::invalid_params(format!("at most {} MB per piece", put::MAX_PIECE >> 20));
     if p.data.len() / 4 * 3 > put::MAX_PIECE + 3 {
         return Err(too_big());
@@ -167,7 +157,7 @@ pub(super) async fn terminal_put_chunk(core: Ctx<'_>, p: PutPieceParams) -> Resu
         if t.writing || p.offset != t.got {
             return Err(RpcError::invalid_params(format!("the next piece starts at {}", t.got)));
         }
-        if t.got + bytes.len() > t.total {
+        if bytes.len() as u64 > t.total - t.got {
             return Err(RpcError::invalid_params(format!("more than the {} bytes begun with", t.total)));
         }
         let id = t.terminal;
@@ -177,7 +167,7 @@ pub(super) async fn terminal_put_chunk(core: Ctx<'_>, p: PutPieceParams) -> Resu
         }
         let t = transfer(&mut st, conn, &p.transfer)?;
         t.writing = true;
-        (t.part.clone(), bytes.len())
+        (t.part.clone(), bytes.len() as u64)
     };
     let at = part.clone();
     let wrote = blocking(move || put::write_at(&at, p.offset, &bytes).map_err(cannot_write)).await;
@@ -206,7 +196,7 @@ pub(super) async fn terminal_put_chunk(core: Ctx<'_>, p: PutPieceParams) -> Resu
 
 pub(super) async fn terminal_put_finish(core: Ctx<'_>, p: PutTransferParams) -> Result<PutResult, RpcError> {
     let (_, conn) = conn(core)?;
-    handle(&p.transfer)?;
+    put::valid_handle(&p.transfer)?;
     let t = {
         let mut st = core.lock();
         let t = transfer(&mut st, conn, &p.transfer)?;
@@ -234,7 +224,7 @@ pub(super) async fn terminal_put_finish(core: Ctx<'_>, p: PutTransferParams) -> 
 
 pub(super) async fn terminal_put_abort(core: Ctx<'_>, p: PutTransferParams) -> Result<Empty, RpcError> {
     let (c, conn) = conn(core)?;
-    handle(&p.transfer)?;
+    put::valid_handle(&p.transfer)?;
     let mut st = core.lock();
     if transfer(&mut st, conn, &p.transfer).is_ok() {
         drop_transfer(&mut st, &p.transfer);

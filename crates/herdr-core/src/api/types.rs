@@ -598,7 +598,7 @@ pub struct PutParams {
     /// The file's name, kept so `.png` stays `.png` (CLI: the local file to send).
     #[arg(value_name = "FILE")]
     pub name: String,
-    /// Its bytes, base64; at most 8 MB raw.
+    /// Its bytes, base64; at most 8 MB raw (a bigger file: terminal.put_begin).
     #[arg(skip)]
     pub data: String,
 }
@@ -607,17 +607,17 @@ pub struct PutParams {
 pub struct PutResult {
     /// Where it landed, as the terminal's machine sees it.
     pub path: String,
-    pub bytes: usize,
+    pub bytes: u64,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct PutBeginParams {
-    /// The terminal: `t7` or a name, on this core.
+    /// The terminal: `t7`, a name, or `machine/t7`.
     pub terminal: String,
     /// The file's name, as for terminal.put.
     pub name: String,
-    /// Its whole size in raw bytes; at most 8 MB.
-    pub bytes: usize,
+    /// Its whole size in raw bytes.
+    pub bytes: u64,
     /// Names this transfer in its pieces: 16 to 64 hex digits the sender picks.
     pub transfer: String,
 }
@@ -632,7 +632,7 @@ pub struct PutBeginResult {
 pub struct PutPieceParams {
     pub transfer: String,
     /// Where these bytes start: exactly the bytes received so far.
-    pub offset: usize,
+    pub offset: u64,
     /// The bytes, base64; at most 1 MB raw.
     pub data: String,
 }
@@ -640,7 +640,7 @@ pub struct PutPieceParams {
 #[derive(Serialize, JsonSchema)]
 pub struct PutPieceResult {
     /// Bytes received so far.
-    pub bytes: usize,
+    pub bytes: u64,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 tokio::task_local! {
     pub(crate) static SEND_CANCELLED: Arc<std::sync::atomic::AtomicBool>;
@@ -182,18 +182,30 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         match ahead.iter().position(|b| *b == b'\n') {
             Some(at) => line = String::from_utf8_lossy(&ahead.drain(..=at).collect::<Vec<u8>>()).into_owned(),
             None => {
-                if read.read_line(&mut line).await? == 0 && ahead.is_empty() {
+                // A line is one message, so it holds no more than a frame.
+                let mut bytes = std::mem::take(&mut ahead);
+                let room = (wire::MAX_PAYLOAD + 1).saturating_sub(bytes.len()) as u64;
+                if (&mut read).take(room).read_until(b'\n', &mut bytes).await? == 0 && bytes.is_empty() {
                     return Ok(());
                 }
-                line.insert_str(0, &String::from_utf8_lossy(&std::mem::take(&mut ahead)));
+                if bytes.len() > wire::MAX_PAYLOAD && bytes.last() != Some(&b'\n') {
+                    drop(bytes);
+                    skip_line(&mut read).await?;
+                    let err = RpcError::invalid_request(format!("a message over {} MB", wire::MAX_PAYLOAD >> 20))
+                        .with_hint("send a bigger file in pieces: terminal.put_begin, as `hc put` does");
+                    write.write_all(format!("{}\n", rpc::response(Value::Null, Err(err))).as_bytes()).await?;
+                    continue;
+                }
+                line = String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             }
         }
         if line.trim().is_empty() {
             continue;
         }
-        let handling = handle(&core, None, Some(&plain), line.as_bytes());
+        let parsed = serde_json::from_str::<Value>(&line);
         // An exec ends when its caller goes away.
-        let method = serde_json::from_str::<Value>(&line).ok().and_then(|r| r["method"].as_str().map(String::from));
+        let method = parsed.as_ref().ok().and_then(|r| r["method"].as_str().map(String::from));
+        let handling = handle(&core, None, Some(&plain), parsed);
         let handled = match method.as_deref() {
             Some("machine.exec") => tokio::select! {
                 handled = handling => handled,
@@ -263,7 +275,10 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     crate::remote::peer_left(&core, &conn);
     conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
     let key = crate::remote::conn_key(&conn);
-    crate::api::forget_puts(&mut core.lock(), |t| t.conn == key);
+    let mut st = core.lock();
+    crate::api::forget_puts(&mut st, |t| t.conn == key);
+    crate::remote::relays_gone(&mut st, key);
+    drop(st);
     writer.abort();
     result
 }
@@ -284,6 +299,21 @@ async fn closed(read: &mut Reader, ahead: &mut Vec<u8>) {
     std::future::pending().await
 }
 
+/// Reads past the rest of a line too long to take, keeping none of it.
+async fn skip_line(read: &mut Reader) -> io::Result<()> {
+    loop {
+        let bytes = read.fill_buf().await?;
+        let (n, done) = match bytes.iter().position(|b| *b == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (bytes.len(), bytes.is_empty()),
+        };
+        read.consume(n);
+        if done {
+            return Ok(());
+        }
+    }
+}
+
 pub fn heartbeat_every() -> std::time::Duration {
     let ms = std::env::var("HC_HEARTBEAT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(15_000);
     std::time::Duration::from_millis(ms)
@@ -295,7 +325,6 @@ async fn plain_events(core: &Arc<Core>, mut sub: api::PlainSub, mut read: Reader
     let stuck = std::time::Duration::from_secs(30);
     let mut tick = tokio::time::interval(heartbeat_every());
     tick.tick().await;
-    let mut ignored = String::new();
     loop {
         let line = tokio::select! {
             line = sub.rx.recv() => match line {
@@ -303,9 +332,11 @@ async fn plain_events(core: &Arc<Core>, mut sub: api::PlainSub, mut read: Reader
                 None => return Ok(()),
             },
             _ = tick.tick() => crate::events::heartbeat_line(core.lock().events.seq),
-            n = read.read_line(&mut ignored) => {
-                ignored.clear();
-                if n? == 0 { return Ok(()) }
+            // What it sends now is ignored, and not kept.
+            n = read.fill_buf() => {
+                let n = n?.len();
+                if n == 0 { return Ok(()) }
+                read.consume(n);
                 continue;
             }
         };
@@ -373,26 +404,31 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
         match (channel, kind) {
             // Calls run side by side so a slow one (kill, wait) never holds up typing.
             (0, wire::DATA) => {
+                let mut parsed = serde_json::from_slice::<Value>(&payload);
+                drop(payload);
                 // A peer's reply to a call of ours, not a call.
-                if let Ok(reply) = serde_json::from_slice::<Value>(&payload)
+                if let Ok(reply) = &mut parsed
                     && reply.get("method").is_none()
                     && crate::remote::reply_in(core, conn, reply)
                 {
                     continue;
                 }
-                let request = serde_json::from_slice::<Value>(&payload).unwrap_or_default();
-                if request["method"] == "$/cancelRequest" {
-                    let id = request["params"]["id"].to_string();
+                let request = parsed.as_ref().ok();
+                if request.is_some_and(|r| r["method"] == "$/cancelRequest") {
+                    let id = request.unwrap()["params"]["id"].to_string();
                     execs.0.iter().filter(|(of, _)| *of == id).for_each(|(_, exec)| exec.abort());
                     sends.cancel(Some(&id));
                     continue;
                 }
-                let cancelled = sends.track(&request);
-                let pending = crate::api::begin_read(conn, &request);
+                let cancelled = request.map(|r| sends.track(r)).unwrap_or_default();
+                let pending = request.and_then(|r| crate::api::begin_read(conn, r));
+                let tracked = request
+                    .filter(|r| matches!(r["method"].as_str(), Some("machine.exec" | "terminal.put")))
+                    .map(|r| r["id"].to_string());
                 let (core, conn) = (core.clone(), conn.clone());
                 let task = tokio::spawn(async move {
                     let _pending = pending;
-                    let handled = SEND_CANCELLED.scope(cancelled, handle(&core, Some(&conn), None, &payload)).await;
+                    let handled = SEND_CANCELLED.scope(cancelled, handle(&core, Some(&conn), None, parsed)).await;
                     if let Some(reply) = &handled.reply {
                         conn.with(|out| {
                             out.control(wire::encode(0, wire::DATA, reply.to_string().as_bytes()));
@@ -407,9 +443,9 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
                     }
                     handled.after(&core);
                 });
-                if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put")) {
+                if let Some(id) = tracked {
                     execs.0.retain(|(_, exec)| !exec.is_finished());
-                    execs.0.push((request["id"].to_string(), task.abort_handle()));
+                    execs.0.push((id, task.abort_handle()));
                 }
             }
             (0, _) => {}
@@ -498,20 +534,20 @@ async fn handle(
     core: &Arc<Core>,
     conn: Option<&Arc<Conn>>,
     plain: Option<&std::sync::Mutex<Option<api::PlainSub>>>,
-    message: &[u8],
+    parsed: Result<Value, serde_json::Error>,
 ) -> Handled {
     let reply = |reply| Handled { reply: Some(reply), framed: false, stop: false };
-    let request: Value = match serde_json::from_slice(message) {
+    let mut request = match parsed {
         Ok(v) => v,
         Err(e) => return reply(rpc::response(Value::Null, Err(RpcError::parse_error(e.to_string())))),
     };
-    let Some(method) = request["method"].as_str() else {
+    let Some(method) = request["method"].as_str().map(String::from) else {
         let err = RpcError::invalid_request("missing method");
         return reply(rpc::response(request["id"].clone(), Err(err)));
     };
     let call = api::Call { core, conn, plain };
-    let params = crate::remote::from_peer(core, conn, request["params"].clone());
-    let result = match crate::remote::route(core, method, &params) {
+    let mut params = crate::remote::from_peer(core, conn, request["params"].take());
+    let result = match crate::remote::route(core, &method, &params) {
         _ if method == "$/orphaned" => crate::remote::orphaned(core, conn, &params).await,
         Ok(Some((crate::remote::To::Machine(machine), params))) if method == "terminal.attach" => match conn {
             Some(conn) => crate::remote::attach(core, conn, &machine, params).await,
@@ -521,8 +557,14 @@ async fn handle(
                 "send hello with framed: true first, or use `hc attach`",
             )),
         },
-        Ok(Some((to, params))) => crate::remote::forward_to(core, &to, method, params).await,
-        Ok(None) => api::dispatch(&call, method, params).await,
+        Ok(Some((crate::remote::To::Machine(machine), params))) if method == "terminal.put_begin" => {
+            crate::remote::put_begin(core, conn, &machine, params).await
+        }
+        Ok(Some((to, params))) => crate::remote::forward_to(core, &to, &method, params).await,
+        Ok(None) => match crate::remote::put_relayed(core, conn, &method, &mut params).await {
+            Some(relayed) => relayed,
+            None => api::dispatch(&call, &method, params).await,
+        },
         Err(e) => Err(e),
     };
     let ok = result.is_ok();

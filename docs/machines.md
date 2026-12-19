@@ -190,6 +190,9 @@ Repeat old/new pairs for several edits; all succeed or none do.
 It travels in small pieces, so typing and other calls to that machine keep going on a slow link,
 and it takes as long as the link needs. A machine with an hc older than this one gets the file in one piece,
 which holds up everything else on its connection and gives up after `machine_timeout`.
+A file over 8 MB streams from hc in pieces, read as they are sent, so no process holds it whole.
+That needs a current hc on both machines: an older core refuses it before anything is sent
+and names the fix (`hc server restart` here, `hc machine update box` there).
 
 ## When something goes wrong
 

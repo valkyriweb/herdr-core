@@ -32,17 +32,255 @@ fn a_file_lands_beside_the_terminal_keeps_its_name_and_goes_with_it() {
     s.json(&["rm", &here]);
     assert!(!std::path::Path::new(path).exists(), "removed with the terminal");
 
-    std::fs::write(&file, vec![0u8; 9 << 20]).unwrap();
-    assert_eq!(
-        s.err(&["--json", "put", &there, file.to_str().unwrap()]).1["error"]["kind"],
-        "invalid_params",
-        "too big"
-    );
-    // Too big even to carry to rohan: refused here, and the line lives on.
-    std::fs::write(&file, vec![0u8; 13 << 20]).unwrap();
-    assert_eq!(s.err(&["--json", "put", &there, file.to_str().unwrap()]).1["error"]["kind"], "invalid_params");
+    // One message carries at most 8 MB: refused here, and the line lives on.
+    let data = herdr_core::put::encode(&vec![0u8; 9 << 20]);
+    let big =
+        s.connect().call(1, "terminal.put", serde_json::json!({"terminal": there, "name": "a.png", "data": data}));
+    assert_eq!(big["error"]["data"]["kind"], "invalid_params", "too big: {}", big["error"]);
     std::fs::write(&file, b"small").unwrap();
     s.json(&["put", &there, file.to_str().unwrap()]);
+}
+
+/// What `hc` printed once it succeeded, and the most memory it held, in bytes:
+/// it is reaped with wait4, which tells.
+fn peak_memory(mut hc: std::process::Child) -> (serde_json::Value, u64) {
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut hc.stdout.take().unwrap(), &mut out).unwrap();
+    let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
+    assert_eq!(unsafe { libc::wait4(hc.id() as i32, &mut status, 0, &mut usage) }, hc.id() as i32);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "{}", String::from_utf8_lossy(&out));
+    // Bytes on macOS, KB elsewhere.
+    let peak = usage.ru_maxrss as u64 * if cfg!(target_os = "macos") { 1 } else { 1024 };
+    (serde_json::from_slice(&out).unwrap(), peak)
+}
+
+/// Minimal FIPS 180-4 SHA-256 for verifying multi-MB streaming transfer integrity.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] =
+        [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let bit_len = (data.len() as u64) * 8;
+    let (blocks, rem) = data.as_chunks::<64>();
+    let mut pad = [0u8; 128];
+    pad[..rem.len()].copy_from_slice(rem);
+    pad[rem.len()] = 0x80;
+    let pad_len = if rem.len() < 56 { 64 } else { 128 };
+    pad[pad_len - 8..pad_len].copy_from_slice(&bit_len.to_be_bytes());
+    let (tail, _) = pad[..pad_len].as_chunks::<64>();
+    for block in blocks.iter().chain(tail.iter()) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn a_big_file_goes_in_pieces_and_hc_holds_one_at_a_time() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    let here = run(&s, &["sleep", "100"]);
+    let file = s.root.join("clip.mov");
+    let put =
+        || s.cmd().args(["--json", "put", &here]).arg(&file).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::fs::write(&file, b"tiny").unwrap();
+    let (_, tiny) = peak_memory(put());
+    // Odd-sized, and no stretch of it looks like another.
+    let clip: Vec<u8> = (0..(24 << 20) + 12_345u32).map(|i| (i ^ (i >> 9) ^ (i >> 17)) as u8).collect();
+    std::fs::write(&file, &clip).unwrap();
+    let (r, peak) = peak_memory(put());
+    // Sanity-check the SHA-256 helper against the NIST "abc" test vector.
+    assert_eq!(sha256(b"abc")[..4], [0xba, 0x78, 0x16, 0xbf]);
+    assert_eq!(r["bytes"], clip.len(), "{r}");
+    let landed = std::fs::read(r["path"].as_str().unwrap()).unwrap();
+    assert_eq!(sha256(&landed), sha256(&clip), "SHA-256 mismatch on local streaming put");
+    assert!(landed == clip, "not the same bytes");
+    // Whole, it would take 24 MB more, and its base64 32 more.
+    assert!(peak < tiny + (16 << 20), "hc held {} MB more than for a tiny put", peak.saturating_sub(tiny) >> 20);
+
+    // Exact chunk boundary (9 MB = 9 * MAX_PIECE) and exact inline cap (8 MB).
+    for (name, slice) in [("aligned.bin", &clip[..9 << 20]), ("boundary.bin", &clip[..8 << 20])] {
+        let f = s.root.join(name);
+        std::fs::write(&f, slice).unwrap();
+        let res = s.json(&["put", &here, f.to_str().unwrap()]);
+        assert_eq!(res["bytes"], slice.len(), "{res}");
+        let got = std::fs::read(res["path"].as_str().unwrap()).unwrap();
+        assert_eq!(sha256(&got), sha256(slice), "SHA-256 mismatch for {name}");
+    }
+
+    // To another machine, passed on piece by piece.
+    let there = run(&s, &["--on", "rohan", "sleep", "100"]);
+    let clip = &clip[..(8 << 20) + 12_345];
+    std::fs::write(&file, clip).unwrap();
+    let afar = s.json(&["put", &there, file.to_str().unwrap()]);
+    assert_eq!(afar["bytes"], clip.len(), "{afar}");
+    let afar_bytes = std::fs::read(afar["path"].as_str().unwrap()).unwrap();
+    assert_eq!(sha256(&afar_bytes), sha256(clip), "SHA-256 mismatch on remote streaming put");
+    assert!(afar_bytes == clip, "not the same bytes there: {afar}");
+    assert!(parts(&rohan).is_empty(), "{:?}", parts(&rohan));
+}
+
+#[test]
+fn a_big_put_whose_caller_goes_leaves_nothing_there() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    slow_uplink(&mut s, &rohan);
+    let there = run(&s, &["--on", "rohan", "sleep", "100"]);
+    let file = s.root.join("clip.mov");
+    std::fs::write(&file, vec![7u8; (8 << 20) + 1]).unwrap();
+    let mut put = s.cmd().args(["put", &there]).arg(&file).spawn().unwrap();
+    wait_until("it began there", || !parts(&rohan).is_empty());
+    put.kill().unwrap();
+    put.wait().unwrap();
+    wait_until("its part is removed", || parts(&rohan).is_empty());
+    std::fs::write(&file, b"next").unwrap();
+    let next = s.json(&["put", &there, file.to_str().unwrap()]);
+    let dir = std::path::Path::new(next["path"].as_str().unwrap()).parent().unwrap();
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "only the finished one landed");
+}
+
+#[test]
+fn a_file_too_big_for_an_older_core_is_refused_before_it_is_sent() {
+    use std::io::{BufRead, Write};
+    let s = Session::new();
+    std::fs::create_dir_all(s.socket().parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(s.socket()).unwrap();
+    let core = std::thread::spawn(move || {
+        // First connection: oversized file (> 8 MB) checks hello features and stops.
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        reader.read_line(&mut String::new()).unwrap();
+        let hello = serde_json::json!({"id": 0, "result": {"framed": true, "features": ["framed", "put_chunks"]}});
+        writeln!(stream, "{hello}").unwrap();
+        let mut rest = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut rest).unwrap();
+        // Second connection: small file (<= 8 MB) still uses plain inline terminal.put on an older core.
+        let (mut stream2, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream2.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "terminal.put");
+        let reply = serde_json::json!({"id": req["id"], "result": {"path": "/old/small.bin", "bytes": 5}});
+        writeln!(stream2, "{reply}").unwrap();
+        rest.len()
+    });
+    let file = s.root.join("clip.mov");
+    std::fs::write(&file, vec![7u8; (8 << 20) + 1]).unwrap();
+    let (_, err) = s.err(&["--json", "put", "t1", file.to_str().unwrap()]);
+    assert_eq!(err["error"]["kind"], "needs_update", "{err}");
+    assert!(err["error"]["message"].as_str().unwrap_or_default().contains("8 MB"), "{err}");
+    assert!(err["error"]["hint"].as_str().unwrap_or_default().contains("hc server restart"), "{err}");
+    let small = s.root.join("small.bin");
+    std::fs::write(&small, b"hello").unwrap();
+    let ok = s.json(&["put", "t1", small.to_str().unwrap()]);
+    assert_eq!((ok["path"].as_str(), ok["bytes"].as_u64()), (Some("/old/small.bin"), Some(5)));
+    assert_eq!(core.join().unwrap(), 0, "nothing sent after the hello");
+    std::fs::remove_file(s.socket()).unwrap();
+}
+
+#[test]
+fn two_clients_relaying_the_same_handle_never_interfere_and_local_abort_leaves_no_file() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    let here = run(&s, &["sleep", "100"]);
+    let there = run(&s, &["--on", "rohan", "sleep", "100"]);
+    let h = "abababababababab";
+    let b64 = herdr_core::put::encode;
+
+    // Two clients on the same core pick the identical handle to rohan: aborting one keeps the other whole.
+    let (mut c1, mut c2) = (framed_conn(&s), framed_conn(&s));
+    let payload: Vec<u8> = (0..128_000u32).map(|i| (i * 19 + 3) as u8).collect();
+    let b1 = serde_json::json!({"terminal": there, "name": "one.bin", "bytes": 100, "transfer": h});
+    let b2 = serde_json::json!({"terminal": there, "name": "two.bin", "bytes": payload.len(), "transfer": h});
+    assert_eq!(framed(&mut c1, 2, "terminal.put_begin", b1)["result"]["transfer"], h);
+    assert_eq!(framed(&mut c2, 2, "terminal.put_begin", b2)["result"]["transfer"], h);
+    assert_eq!(
+        framed(
+            &mut c1,
+            3,
+            "terminal.put_chunk",
+            serde_json::json!({"transfer": h, "offset": 0, "data": b64(&[1u8; 50])})
+        )["result"]["bytes"],
+        50
+    );
+    assert!(framed(&mut c1, 4, "terminal.put_abort", serde_json::json!({"transfer": h}))["result"].is_object());
+    // Client 2 is unaffected and lands cleanly with matching SHA-256.
+    assert_eq!(
+        framed(
+            &mut c2,
+            3,
+            "terminal.put_chunk",
+            serde_json::json!({"transfer": h, "offset": 0, "data": b64(&payload)})
+        )["result"]["bytes"],
+        payload.len()
+    );
+    let done = framed(&mut c2, 4, "terminal.put_finish", serde_json::json!({"transfer": h}));
+    let landed = std::fs::read(done["result"]["path"].as_str().unwrap()).unwrap();
+    assert_eq!(sha256(&landed), sha256(&payload));
+    wait_until("no parts left on rohan", || parts(&rohan).is_empty());
+
+    // A local streaming put aborted mid-transfer leaves zero destination or part files.
+    let local_dir = s.root.join("state/herdr-core/test/files").join(&here);
+    let lb = serde_json::json!({"terminal": here, "name": "aborted.mov", "bytes": 1000, "transfer": h});
+    assert_eq!(framed(&mut c1, 10, "terminal.put_begin", lb)["result"]["transfer"], h);
+    assert_eq!(
+        framed(
+            &mut c1,
+            11,
+            "terminal.put_chunk",
+            serde_json::json!({"transfer": h, "offset": 0, "data": b64(&[9u8; 200])})
+        )["result"]["bytes"],
+        200
+    );
+    // Same connection cannot reuse handle `h` for a relayed put while local `h` is active.
+    let clash = serde_json::json!({"terminal": there, "name": "clash.bin", "bytes": 10, "transfer": h});
+    assert_eq!(framed(&mut c1, 12, "terminal.put_begin", clash)["error"]["data"]["kind"], "invalid_params");
+    assert!(framed(&mut c1, 13, "terminal.put_abort", serde_json::json!({"transfer": h}))["result"].is_object());
+    let entries: Vec<_> = std::fs::read_dir(&local_dir).into_iter().flatten().flatten().collect();
+    assert!(entries.is_empty(), "aborted local transfer left files behind: {entries:?}");
 }
 
 /// `s` with rohan behind a fake ssh whose uplink carries ~100 KB/s, and calls
@@ -229,10 +467,6 @@ fn pieces_must_come_in_order_and_whole_and_go_with_their_connection() {
     let b64 = herdr_core::put::encode;
 
     let begin = |name: &str, bytes: usize, transfer: &str| serde_json::json!({"terminal": t, "name": name, "bytes": bytes, "transfer": transfer});
-    assert_eq!(
-        kind(&call(&mut conn, "terminal.put_begin", begin("a.png", 9 << 20, "aaaaaaaaaaaaaaaa"))),
-        "invalid_params"
-    );
     assert_eq!(kind(&call(&mut conn, "terminal.put_begin", begin("a.png", 6, "../not-hex-at-all"))), "invalid_params");
     let begun = call(&mut conn, "terminal.put_begin", begin("a.png", 6, "aaaaaaaaaaaaaaaa"));
     let transfer = begun["result"]["transfer"].clone();

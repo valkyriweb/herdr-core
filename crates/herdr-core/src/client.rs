@@ -3,8 +3,9 @@
 use crate::paths::Paths;
 use crate::platform::{self, Stream};
 use crate::rpc::RpcError;
+use crate::wire;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -292,6 +293,69 @@ pub fn call(stream: &Stream, method: &str, params: Value) -> Result<Value, RpcEr
         Some(err) => Err(RpcError::from_json(err)),
         None => Ok(reply["result"].clone()),
     }
+}
+
+/// A framed connection for calls one after another, each in a frame of its
+/// own, so none has to fit in a line (`hc put` of a big file).
+pub struct Framed {
+    stream: Stream,
+    reader: BufReader<Stream>,
+    next: u64,
+    /// What the core takes, as its hello said.
+    pub features: Vec<String>,
+}
+
+impl Framed {
+    pub fn open(paths: &Paths) -> Result<Framed, RpcError> {
+        let stream = connect_or_start(paths)?;
+        let lost = |e: std::io::Error| unavailable(format!("lost the core: {e}"));
+        let mut reader = BufReader::new(stream.try_clone().map_err(lost)?);
+        (&stream).write_all(HELLO_FRAMED).map_err(lost)?;
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(lost)?;
+        let reply: Value = serde_json::from_str(&line).map_err(|_| unavailable(CLOSED.into()))?;
+        if let Some(err) = reply.get("error") {
+            return Err(RpcError::from_json(err));
+        }
+        let features = reply["result"]["features"].as_array().into_iter().flatten();
+        let features = features.filter_map(|f| f.as_str().map(String::from)).collect();
+        Ok(Framed { stream, reader, next: 1, features })
+    }
+
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let lost = |e: std::io::Error| unavailable(format!("lost the core: {e}"));
+        let id = self.next;
+        self.next += 1;
+        let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
+        req["params"] = params; // moved in: json! would copy a piece
+        (&self.stream).write_all(&wire::encode(0, wire::DATA, req.to_string().as_bytes())).map_err(lost)?;
+        loop {
+            let (channel, kind, payload) = read_frame(&mut self.reader).ok_or_else(|| unavailable(CLOSED.into()))?;
+            let reply: Value = match (channel, kind) {
+                (0, wire::DATA) => serde_json::from_slice(&payload).map_err(|e| unavailable(e.to_string()))?,
+                _ => continue,
+            };
+            if reply["id"] == id {
+                return match reply.get("error") {
+                    Some(err) => Err(RpcError::from_json(err)),
+                    None => Ok(reply["result"].clone()),
+                };
+            }
+        }
+    }
+}
+
+/// What a client sends first to switch its connection to frames.
+pub const HELLO_FRAMED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n";
+
+/// One frame from a blocking reader; None once it ends or breaks.
+pub fn read_frame(r: &mut impl Read) -> Option<(u32, u8, Vec<u8>)> {
+    let mut header = [0u8; wire::HEADER];
+    r.read_exact(&mut header).ok()?;
+    let (channel, kind, len) = wire::decode_header(&header).ok()?;
+    let mut payload = vec![0; len];
+    r.read_exact(&mut payload).ok()?;
+    Some((channel, kind, payload))
 }
 
 /// The hc terminal we run in, if it belongs to the core we talk to: its id

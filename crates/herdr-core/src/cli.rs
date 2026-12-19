@@ -15,12 +15,14 @@ use std::io::{IsTerminal, Read};
 mod file;
 mod machine;
 mod output;
+mod put;
 mod run;
 mod server;
 mod update;
 use file::*;
 use machine::*;
 use output::*;
+use put::*;
 use run::*;
 use server::*;
 use update::*;
@@ -474,11 +476,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
             Out { json: r, human }
         }
-        Cmd::Put(mut p) => {
-            let bytes = std::fs::read(&p.name)
-                .map_err(|e| RpcError::new("usage", format!("cannot read {}: {e}", p.name), ""))?;
-            p.data = crate::put::encode(&bytes);
-            let r = call("terminal.put", to(&p))?;
+        Cmd::Put(p) => {
+            let r = put(&paths, p)?;
             let human = r["path"].as_str().unwrap_or_default().to_string();
             Out { json: r, human }
         }
@@ -747,17 +746,24 @@ struct Owed {
 
 /// Forwards the caller's input, counting the plain-mode lines the core answers.
 fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed: &std::sync::Mutex<Owed>) {
+    use std::io::BufRead;
     let mut line = Vec::new();
+    let max = (crate::wire::MAX_PAYLOAD + 1) as u64;
     loop {
         line.clear();
-        if !matches!(from.read_until(b'\n', &mut line), Ok(1..)) {
+        if !matches!(from.by_ref().take(max).read_until(b'\n', &mut line), Ok(1..)) {
             return;
         }
-        // Input that ends mid-line still ends that line, as EOF does on Unix.
-        if line.last() != Some(&b'\n') {
-            line.push(b'\n');
-        }
-        let (answered, last) = plain_line(&line);
+        let oversized = line.len() > crate::wire::MAX_PAYLOAD && line.last() != Some(&b'\n');
+        let (answered, last) = if oversized {
+            (true, false) // the core skips the rest of the line and answers invalid_request
+        } else {
+            // Input that ends mid-line still ends that line, as EOF does on Unix.
+            if line.last() != Some(&b'\n') {
+                line.push(b'\n');
+            }
+            plain_line(&line)
+        };
         {
             let mut owed = owed.lock().unwrap();
             owed.replies += usize::from(answered);
@@ -765,6 +771,26 @@ fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed:
         }
         if to.write_all(&line).is_err() {
             return;
+        }
+        if oversized {
+            loop {
+                let Ok(buf) = from.fill_buf() else { return };
+                if buf.is_empty() {
+                    let _ = to.write_all(b"\n");
+                    return;
+                }
+                let (n, done) = match buf.iter().position(|b| *b == b'\n') {
+                    Some(at) => (at + 1, true),
+                    None => (buf.len(), false),
+                };
+                if to.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+                from.consume(n);
+                if done {
+                    break;
+                }
+            }
         }
         if last {
             return pump(from, to);
@@ -829,7 +855,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rm", "machine.rm"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
-/// pieces of a put between cores.
+/// pieces a big put comes in (`hc put` sends them itself).
 pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",

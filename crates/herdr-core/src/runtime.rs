@@ -107,6 +107,8 @@ pub struct State {
     pub mirrors: HashMap<String, std::collections::BTreeMap<String, serde_json::Value>>,
     /// Puts arriving in pieces from other cores, by transfer handle.
     pub puts: HashMap<String, crate::put::Transfer>,
+    /// Puts in pieces a client here sends to a machine, by (connection, handle).
+    pub put_relays: HashMap<(usize, String), crate::remote::Relay>,
 }
 
 pub struct Link {

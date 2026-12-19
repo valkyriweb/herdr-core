@@ -26,6 +26,7 @@ type Waiting = (oneshot::Sender<Value>, Option<(Sink, bool)>);
 mod put;
 mod run;
 mod viewers;
+pub use put::{Relay, put_begin, put_relayed, relays_gone};
 use run::forward_once;
 #[cfg(test)]
 use viewers::automatic_input;
@@ -124,7 +125,9 @@ impl Line {
         deadline: Duration,
     ) -> Result<Value, RpcError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
+        req["params"] = params; // moved in: json! would copy a piece
+        let req = req.to_string();
         // Too big for one frame would end the whole line: refuse just this call.
         if req.len() > wire::MAX_PAYLOAD {
             return Err(RpcError::invalid_params(format!(
@@ -719,10 +722,10 @@ pub fn peer_left(core: &Core, conn: &Arc<Conn>) {
 }
 
 /// A reply from a peer to one of our calls. False: not a peer's connection.
-pub fn reply_in(core: &Core, conn: &Arc<Conn>, reply: Value) -> bool {
+pub fn reply_in(core: &Core, conn: &Arc<Conn>, reply: &mut Value) -> bool {
     let key = conn_key(conn);
     let line = core.lock().peer_lines.values().find(|(k, _)| *k == key).map(|(_, l)| l.clone());
-    line.map(|l| l.take_reply(reply)).is_some()
+    line.map(|l| l.take_reply(std::mem::take(reply))).is_some()
 }
 
 /// Notes for a parent on a peer: over its line now, else kept until it is back.
@@ -815,6 +818,7 @@ const ON_A_TERMINAL: &[&str] = &[
     "terminal.interrupt",
     "terminal.wait",
     "terminal.put",
+    "terminal.put_begin",
 ];
 
 /// Where a call goes when it isn't here.
@@ -842,36 +846,47 @@ fn named(core: &Core, st: &State, prefix: &str) -> Result<Option<To>, RpcError> 
 /// Where a call goes: here (`None`), or elsewhere with the params to send,
 /// addresses as they are seen there.
 pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Value)>, RpcError> {
-    let st = core.lock();
-    let mut params = params.clone();
-    let to = if matches!(
+    let (to, mut params) = if matches!(
         method,
         "terminal.run" | "machine.exec" | "file.read" | "file.write" | "file.edit" | "doc.get" | "doc.set"
     ) {
-        let Some(on) = params["on"].as_str().map(String::from) else { return Ok(None) };
+        let Some(on) = params["on"].as_str() else { return Ok(None) };
+        let to = {
+            let st = core.lock();
+            match named(core, &st, on)? {
+                Some(To::Peer { name, .. }) => return Err(crate::machines::unknown(&st.machines, &name)),
+                Some(to) => to,
+                None => return Ok(None),
+            }
+        };
+        let mut params = params.clone();
         params.as_object_mut().map(|p| p.remove("on"));
-        match named(core, &st, &on)? {
-            Some(To::Peer { name, .. }) => return Err(crate::machines::unknown(&st.machines, &name)),
-            to => to,
-        }
+        (to, params)
     } else if ON_A_TERMINAL.contains(&method) && params["children"].is_null() {
-        let Some((prefix, local)) =
-            params["terminal"].as_str().and_then(|t| t.split_once('/')).map(|(a, b)| (a.to_string(), b.to_string()))
-        else {
+        let Some((prefix, local)) = params["terminal"].as_str().and_then(|t| t.split_once('/')) else {
             return Ok(None);
         };
-        let to = named(core, &st, &prefix)?;
-        if let Some(To::Peer { name, .. }) = &to
-            && !CALLS_BACK.contains(&method)
-        {
-            return Err(RpcError::new("denied", format!("{name} only takes send, read, get and wait from here"), ""));
-        }
+        let local = local.to_string();
+        let to = {
+            let st = core.lock();
+            let Some(to) = named(core, &st, prefix)? else { return Ok(None) };
+            if let To::Peer { name, .. } = &to
+                && !CALLS_BACK.contains(&method)
+            {
+                return Err(RpcError::new(
+                    "denied",
+                    format!("{name} only takes send, read, get and wait from here"),
+                    "",
+                ));
+            }
+            to
+        };
+        let mut params = params.clone();
         params["terminal"] = local.into();
-        to
+        (to, params)
     } else {
-        None
+        return Ok(None);
     };
-    let Some(to) = to else { return Ok(None) };
     // Our callers travel by our id (the machine names them; see `from_peer`);
     // a peer names callers from here itself.
     if let (To::Machine(_), Some(caller)) = (&to, params["caller"].as_str()) {
