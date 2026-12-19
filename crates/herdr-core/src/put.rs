@@ -8,16 +8,32 @@ use std::time::Duration;
 pub const MAX_BYTES: usize = 8 << 20;
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// Each byte's value as a base64 digit.
+const DIGIT: [Option<u8>; 256] = {
+    let mut digit = [None; 256];
+    let mut i = 0;
+    while i < 64 {
+        digit[B64[i] as usize] = Some(i as u8);
+        i += 1;
+    }
+    digit
+};
 
 pub fn encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    encode_into(bytes, &mut out);
+    out
+}
+
+/// Appends base64 for `bytes` to `out`, reusing its capacity.
+pub fn encode_into(bytes: &[u8], out: &mut String) {
+    out.reserve(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
         for i in 0..4 {
             out.push(if i <= chunk.len() { B64[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
         }
     }
-    out
 }
 
 pub fn decode(text: &str) -> Option<Vec<u8>> {
@@ -25,7 +41,7 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0);
     for c in text {
-        acc = acc << 6 | B64.iter().position(|b| b == c)? as u32;
+        acc = acc << 6 | DIGIT[*c as usize]? as u32;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
@@ -55,7 +71,10 @@ pub fn stage(state: &Path, id: u32, name: &str, bytes: &[u8]) -> io::Result<Path
     std::fs::create_dir_all(&dir)?;
     land(&dir, name, |path| {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-        f.write_all(bytes)
+        // One that fails (a full disk) leaves no part of itself; close before removing (Windows).
+        let wrote = f.write_all(bytes);
+        drop(f);
+        wrote.inspect_err(|_| drop(std::fs::remove_file(path)))
     })
 }
 
@@ -95,14 +114,22 @@ const PIECE_TIME: Duration = Duration::from_millis(350);
 /// Part files start so; `clean` names never do.
 const PART: &str = ".hc-put-";
 
+/// A transfer's handle: what the sender picked, checked before anything keeps it.
+pub fn valid_handle(transfer: &str) -> Result<(), crate::rpc::RpcError> {
+    match (16..=64).contains(&transfer.len()) && transfer.bytes().all(|b| b.is_ascii_hexdigit()) {
+        true => Ok(()),
+        false => Err(crate::rpc::RpcError::invalid_params("transfer must be 16 to 64 hex digits")),
+    }
+}
+
 /// A chunked put in progress, bound to the connection that began it.
 pub struct Transfer {
     pub terminal: u32,
     pub conn: usize,
     pub name: String,
     pub part: PathBuf,
-    pub total: usize,
-    pub got: usize,
+    pub total: u64,
+    pub got: u64,
     pub writing: bool,
 }
 
@@ -116,9 +143,9 @@ pub fn open_part(state: &Path, id: u32, handle: &str) -> io::Result<PathBuf> {
 }
 
 /// Writes a piece at `offset`; a part removed meanwhile is not made again.
-pub fn write_at(part: &Path, offset: usize, bytes: &[u8]) -> io::Result<()> {
+pub fn write_at(part: &Path, offset: u64, bytes: &[u8]) -> io::Result<()> {
     let mut f = std::fs::OpenOptions::new().write(true).open(part)?;
-    f.seek(io::SeekFrom::Start(offset as u64))?;
+    f.seek(io::SeekFrom::Start(offset))?;
     f.write_all(bytes)
 }
 
@@ -157,9 +184,16 @@ mod tests {
 
     #[test]
     fn base64_round_trips_and_names_are_safe() {
+        let mut reused = String::with_capacity(64);
+        let ptr = reused.as_ptr();
         for len in 0..10 {
             let bytes: Vec<u8> = (0..len).map(|i| (i * 37) as u8).collect();
-            assert_eq!(decode(&encode(&bytes)).unwrap(), bytes);
+            let encoded = encode(&bytes);
+            reused.clear();
+            encode_into(&bytes, &mut reused);
+            assert_eq!(reused, encoded);
+            assert_eq!(reused.as_ptr(), ptr, "reuses capacity");
+            assert_eq!(decode(&encoded).unwrap(), bytes);
         }
         assert_eq!(encode(b"hi!"), "aGkh");
         assert_eq!(decode("not base64!"), None);

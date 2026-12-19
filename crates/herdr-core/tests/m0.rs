@@ -105,6 +105,15 @@ fn plain_mode_speaks_json_rpc_lines() {
     conn.reader.read_line(&mut line).unwrap();
     let parse: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(parse["error"]["code"], -32700);
+
+    // A line holds one message of at most a frame's size: the rest of a longer one is never kept.
+    let long = json!({"jsonrpc": "2.0", "id": 5, "method": "hello", "params": {"pad": "x".repeat(17 << 20)}});
+    writeln!(conn.writer, "{long}").unwrap();
+    line.clear();
+    conn.reader.read_line(&mut line).unwrap();
+    let refused: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(refused["error"]["code"], -32600, "{refused}");
+    assert_eq!(conn.call(6, "hello", json!({}))["id"], 6, "and the connection goes on");
 }
 
 #[test]

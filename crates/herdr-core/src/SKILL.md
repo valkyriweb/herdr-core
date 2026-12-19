@@ -179,6 +179,7 @@ started once you have their results: `hc kill <t>; hc rm <t>`.
 Use the returned address to wait/read it; don't launch a duplicate.
 `hc attach <t>` lets a person interact directly; Ctrl+\ detaches.
 `hc put <t> <file>` sends a file beside a terminal and prints its destination.
+Over 8 MB it streams in pieces, which an older core refuses with `needs_update`: follow its hint.
 `hc label <t> key=value` adds labels.
 
 ## Other machines and files

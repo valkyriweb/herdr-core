@@ -24,6 +24,7 @@ pub const FEATURES: &[&str] = &[
     "automatic_input",
     "restart_environment",
     "put_chunks",
+    "put_stream",
 ];
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
@@ -121,19 +122,19 @@ methods! { Ctx<'_>;
         "Press the stop key (esc if it reports status, else ctrl+c), then report what was observed. Never escalates.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params"];
     "terminal.put" => terminal_put, PutParams => PutResult,
-        "Write bytes to a file beside a live terminal, on its machine, for its program to read (a pasted image). Lands in a folder of its own, removed with the terminal; the name is kept (a suffix when taken). To another machine it travels in pieces between other traffic, for as long as the link needs. Types nothing: paste the path yourself.",
+        "Write bytes to a file beside a live terminal, on its machine, for its program to read (a pasted image). Lands in a folder of its own, removed with the terminal; the name is kept (a suffix when taken). To another machine it travels in pieces between other traffic, for as long as the link needs. Types nothing: paste the path yourself. At most 8 MB; a bigger file comes in pieces (terminal.put_begin), as `hc put` sends it.",
         errors ["not_found", "machine_unknown", "finished", "invalid_params", "unavailable"];
     "terminal.put_begin" => terminal_put_begin, PutBeginParams => PutBeginResult,
-        "Between cores: begin a put that comes in pieces, so a big file never holds up a line. The file appears only once finished.",
-        errors ["not_found", "finished", "invalid_params", "unavailable", "needs_framed"];
+        "Begin a put that comes in pieces, on a framed connection: a file of any size, which neither side holds whole and a line carries between other traffic. To `machine/t7` this core passes each piece on as it comes. The file appears only once finished.",
+        errors ["not_found", "machine_unknown", "finished", "invalid_params", "unavailable", "needs_framed", "needs_update"];
     "terminal.put_chunk" => terminal_put_chunk, PutPieceParams => PutPieceResult,
-        "Between cores: the next piece of a put, at exactly the offset received so far. Answers once written.",
-        errors ["not_found", "invalid_params", "needs_framed"];
+        "The next piece of a put, at exactly the offset received so far. Answers once written.",
+        errors ["not_found", "invalid_params", "unavailable", "needs_framed"];
     "terminal.put_finish" => terminal_put_finish, PutTransferParams => PutResult,
-        "Between cores: the put is whole: the file lands as terminal.put lands it, never replacing another.",
-        errors ["not_found", "finished", "invalid_params", "needs_framed"];
+        "The put is whole: the file lands as terminal.put lands it, never replacing another.",
+        errors ["not_found", "finished", "invalid_params", "unavailable", "needs_framed"];
     "terminal.put_abort" => terminal_put_abort, PutTransferParams => Empty,
-        "Between cores: give up a put; what came is removed. Also happens when its connection or terminal goes.",
+        "Give up a put; what came is removed. Also happens when its connection or terminal goes.",
         errors ["needs_framed"];
     "machine.exec" => machine_exec, ExecParams => ExecResult,
         "Run one program here or on a machine (`on`) without a terminal; return its exit code and exactly what it wrote (base64). `argv` runs as given, `line` in that machine's shell. Everything it started ends with it: at its exit, at `timeout` (default 60 s), or when the caller goes away. A nonzero exit or a timeout is a result, not an error.",

@@ -30,11 +30,17 @@ pub const MAX_PENDING: usize = 4 << 20;
 pub const MAX_CONTROL: usize = 64 << 20;
 const CHUNK: usize = 16 * 1024;
 
+pub fn encode_header(channel: u32, kind: u8, len: usize) -> [u8; HEADER] {
+    let mut header = [0u8; HEADER];
+    header[0..4].copy_from_slice(&channel.to_le_bytes());
+    header[4] = kind;
+    header[5..9].copy_from_slice(&(len as u32).to_le_bytes());
+    header
+}
+
 pub fn encode(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + payload.len());
-    out.extend_from_slice(&channel.to_le_bytes());
-    out.push(kind);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&encode_header(channel, kind, payload.len()));
     out.extend_from_slice(payload);
     out
 }

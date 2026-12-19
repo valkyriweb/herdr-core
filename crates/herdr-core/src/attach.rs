@@ -8,7 +8,7 @@ use crate::rpc::RpcError;
 use crate::viewers::Display;
 use crate::wire;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -196,9 +196,7 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     let stream = client::connect_or_start(paths)?;
     let lost = |e: std::io::Error| RpcError::new("unavailable", format!("lost the core: {e}"), "");
     let mut reader = BufReader::new(stream.try_clone().map_err(lost)?);
-    (&stream)
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")
-        .map_err(lost)?;
+    (&stream).write_all(client::HELLO_FRAMED).map_err(lost)?;
     reader.read_line(&mut String::new()).map_err(lost)?;
     let writer = Arc::new(Mutex::new(stream));
     let send = {
@@ -216,7 +214,7 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     let mut early_frames = Vec::new();
     let channel = loop {
         let (ch, kind, payload) =
-            read_frame(&mut reader).ok_or_else(|| lost(std::io::ErrorKind::UnexpectedEof.into()))?;
+            client::read_frame(&mut reader).ok_or_else(|| lost(std::io::ErrorKind::UnexpectedEof.into()))?;
         if ch == 0 && kind == wire::DATA {
             let reply: Value = serde_json::from_slice(&payload).unwrap_or_default();
             if let Some(err) = reply.get("error") {
@@ -237,7 +235,7 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
         let (done, ending, send) = (done.clone(), ending.clone(), send.clone());
         std::thread::spawn(move || {
             let mut frames =
-                early_frames.into_iter().map(Some).chain(std::iter::from_fn(|| Some(read_frame(&mut reader))));
+                early_frames.into_iter().map(Some).chain(std::iter::from_fn(|| Some(client::read_frame(&mut reader))));
             while let Some(Some((ch, kind, payload))) = frames.next() {
                 match (ch == channel, kind) {
                     (true, wire::DATA) => {
@@ -336,15 +334,6 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
         None if detached => format!("[detached from {address}]"),
         None => format!("[lost the core; it keeps {address} running: hc attach {address}]"),
     })
-}
-
-fn read_frame(r: &mut impl Read) -> Option<(u32, u8, Vec<u8>)> {
-    let mut header = [0u8; wire::HEADER];
-    r.read_exact(&mut header).ok()?;
-    let (channel, kind, len) = wire::decode_header(&header).ok()?;
-    let mut payload = vec![0; len];
-    r.read_exact(&mut payload).ok()?;
-    Some((channel, kind, payload))
 }
 
 #[cfg(test)]

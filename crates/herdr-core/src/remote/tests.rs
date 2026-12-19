@@ -395,3 +395,47 @@ fn the_line_lost_notice_shows_even_if_the_line_dropped_mid_sequence() {
     screen.write(lost_notice("rohan").as_bytes());
     assert!(screen.plain_text().contains("[line to rohan lost"));
 }
+
+#[tokio::test]
+async fn a_put_too_big_for_a_machines_hc_is_refused_before_anything_goes_there() {
+    let root = crate::test_tmp().join(format!("hc-put-relay-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let machine: Machine = serde_json::from_value(json!({
+        "name": "away", "target": "away", "id": "away", "host": "away", "version": "test", "session": null
+    }))
+    .unwrap();
+    let conn = Arc::new(Conn::default());
+    let cases = [
+        (json!(["put_chunks"]), (8u64 << 20) + 1, "at most 8 MB per put"),
+        (json!(["put_chunks"]), 5_082_367_891u64, "at most 8 MB per put"),
+        (json!([]), 5u64, "no puts in pieces"),
+    ];
+    for (features, bytes, takes) in cases {
+        let (frames, mut rx) = mpsc::unbounded_channel();
+        let line = Line::new(frames, &json!({"features": features}));
+        core.lock().lines.insert("away".into(), LineState::Connected(line));
+        let begin = json!({"terminal": "t1", "name": "a.mov", "bytes": bytes, "transfer": "ab12ab12ab12ab12"});
+        let e = put_begin(&core, Some(&conn), &machine, begin).await.unwrap_err();
+        assert_eq!((e.kind.as_str(), e.hint.as_str()), ("needs_update", "hc machine update away"), "{}", e.message);
+        assert!(e.message.contains(takes), "{}", e.message);
+        assert!(rx.try_recv().is_err(), "nothing went there");
+    }
+    // A malformed handle is refused here before anything goes to the machine.
+    let (frames, mut rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({"features": ["put_chunks", "put_stream"]}));
+    core.lock().lines.insert("away".into(), LineState::Connected(line));
+    let bad = json!({"terminal": "t1", "name": "a.mov", "bytes": 10, "transfer": "../bad"});
+    let e = put_begin(&core, Some(&conn), &machine, bad).await.unwrap_err();
+    assert_eq!(e.kind, "invalid_params", "{}", e.message);
+    assert!(rx.try_recv().is_err(), "nothing went there");
+    assert!(core.lock().put_relays.is_empty());
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
